@@ -251,7 +251,11 @@ static int R2_RET(int t)
 {
     t &= VT_BTYPE;
 #if PTR_SIZE == 4
-    if (t == VT_LLONG)
+    if (t == VT_LLONG
+#ifdef TCC_TARGET_MINI
+        || t == VT_DOUBLE || t == VT_LDOUBLE
+#endif
+        )
         return REG_IRE2;
 #elif defined TCC_TARGET_X86_64
     if (t == VT_QLONG)
@@ -1742,11 +1746,17 @@ static void tcc_debug_end_scope(Sym *b, int bounds)
 static void incr_offset(int offset)
 {
     int t = vtop->type.t;
+#ifdef TCC_TARGET_MINI
+    int unaligned = vtop->r & VT_UNALIGNED;
+#endif
     gaddrof(); /* remove VT_LVAL */
     vtop->type.t = VT_PTRDIFF_T; /* set scalar type */
     vpushs(offset);
     gen_op('+');
     vtop->r |= VT_LVAL;
+#ifdef TCC_TARGET_MINI
+    vtop->r |= unaligned;
+#endif
     vtop->type.t = t;
 }
 
@@ -2268,6 +2278,10 @@ static void gen_opl(int op)
         break;
     default:
         /* compare operations */
+    {
+#ifdef TCC_TARGET_MINI
+        SValue high_left, high_right;
+#endif
         t = vtop->type.t;
         vswap();
         lexpand();
@@ -2297,6 +2311,10 @@ static void gen_opl(int op)
             op1 = TOK_UGE;
         a = 0;
         b = 0;
+#ifdef TCC_TARGET_MINI
+        high_left = vtop[-1];
+        high_right = vtop[0];
+#endif
         gen_op(op1);
         if (op == TOK_NE) {
             b = gvtst(0, 0);
@@ -2304,8 +2322,15 @@ static void gen_opl(int op)
             a = gvtst(1, 0);
             if (op != TOK_EQ) {
                 /* generate non equal test */
+#ifdef TCC_TARGET_MINI
+                /* MiniISA has no flags to reuse from the preceding branch. */
+                vpushv(&high_left);
+                vpushv(&high_right);
+                gen_op(TOK_NE);
+#else
                 vpushi(0);
                 vset_VT_CMP(TOK_NE);
+#endif
                 b = gvtst(0, 0);
             }
         }
@@ -2327,6 +2352,7 @@ static void gen_opl(int op)
         gvtst_set(1, a);
         gvtst_set(0, b);
         break;
+    }
     }
 }
 #endif
@@ -2502,7 +2528,7 @@ static void gen_opic(int op)
     }
 }
 
-#if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64
+#if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64 || defined TCC_TARGET_MINI
 # define gen_negf gen_opf
 #elif defined TCC_TARGET_ARM
 void gen_negf(int op)
@@ -7714,6 +7740,9 @@ static void init_putz(init_params *p, unsigned long c, int size)
     if (p->sec) {
         /* nothing to do because globals are already set to zero */
     } else {
+#ifdef TCC_TARGET_MINI
+        mini_zero_local((int)c, size);
+#else
         vpush_helper_func(TOK_memset);
         vseti(VT_LOCAL, c);
         vpushi(0);
@@ -7722,6 +7751,7 @@ static void init_putz(init_params *p, unsigned long c, int size)
         vswap();  /* using __aeabi_memset(void*, size_t, int) */
 #endif
         gfunc_call(3);
+#endif
     }
 }
 

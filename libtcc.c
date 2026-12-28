@@ -53,6 +53,9 @@
 #include "riscv64-gen.c"
 #include "riscv64-link.c"
 #include "riscv64-asm.c"
+#elif defined(TCC_TARGET_MINI)
+#include "mini-gen.c"
+#include "mini-link.c"
 #else
 #error unknown target
 #endif
@@ -1736,6 +1739,9 @@ static const FlagDef options_f[] = {
     { offsetof(TCCState, dollars_in_identifiers), 0, "dollars-in-identifiers" },
     { offsetof(TCCState, test_coverage), 0, "test-coverage" },
     { offsetof(TCCState, reverse_funcargs), 0, "reverse-funcargs" },
+#ifdef TCC_TARGET_MINI
+    { offsetof(TCCState, mini_postopt), 0, "mini-postopt" },
+#endif
     { offsetof(TCCState, gnu89_inline), 0, "gnu89-inline" },
     { offsetof(TCCState, unwind_tables), 0, "asynchronous-unwind-tables" },
     { 0, 0, NULL }

@@ -127,6 +127,9 @@ static const char help2[] =
     "  gnu89-inline                  'extern inline' is like 'static inline'\n"
     "  asynchronous-unwind-tables    create eh_frame section [on]\n"
     "  test-coverage                 create code coverage code\n"
+#ifdef TCC_TARGET_MINI
+    "  mini-postopt                  promote leaf stack slots and fold copies [off]\n"
+#endif
     "-m... target specific options:\n"
     "  ms-bitfields                  use MSVC bitfield layout\n"
 #ifdef TCC_TARGET_ARM
