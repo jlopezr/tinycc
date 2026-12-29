@@ -178,6 +178,9 @@ ST_FUNC void gsym(int t)
 static int gind()
 {
   int t = ind;
+#ifdef TCC_TARGET_MINI
+  mini_row_barrier();
+#endif
   CODE_ON();
   if (debug_modes)
     tcc_tcov_block_begin(tcc_state);
@@ -1486,6 +1489,10 @@ ST_FUNC int get_reg_ex(int rc, int rc2)
 }
 #endif
 
+#ifndef TCC_ALLOCATABLE_REGS
+#define TCC_ALLOCATABLE_REGS NB_REGS
+#endif
+
 /* find a free register of class 'rc'. If none, save one register */
 ST_FUNC int get_reg(int rc)
 {
@@ -1493,7 +1500,7 @@ ST_FUNC int get_reg(int rc)
     SValue *p;
 
     /* find a free register */
-    for(r=0;r<NB_REGS;r++) {
+    for(r=0;r<TCC_ALLOCATABLE_REGS;r++) {
         if (reg_classes[r] & rc) {
             if (nocode_wanted)
                 return r;
@@ -1513,10 +1520,10 @@ ST_FUNC int get_reg(int rc)
     for(p=vstack;p<=vtop;p++) {
         /* look at second register (if long long) */
         r = p->r2;
-        if (r < VT_CONST && (reg_classes[r] & rc))
+        if (r < TCC_ALLOCATABLE_REGS && (reg_classes[r] & rc))
             goto save_found;
         r = p->r & VT_VALMASK;
-        if (r < VT_CONST && (reg_classes[r] & rc)) {
+        if (r < TCC_ALLOCATABLE_REGS && (reg_classes[r] & rc)) {
         save_found:
             save_reg(r);
             return r;

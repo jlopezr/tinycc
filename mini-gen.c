@@ -1,5 +1,7 @@
 #ifdef TARGET_DEFS_ONLY
-#define NB_REGS 6
+#define NB_REGS 7
+/* The last register is reserved for explicit promotion across calls. */
+#define TCC_ALLOCATABLE_REGS 6
 #define RC_INT 1
 #define RC_FLOAT 2
 #define RC_IRET 4
@@ -15,6 +17,7 @@
 #define TCC_TARGET_NATIVE_STRUCT_COPY
 ST_FUNC void gen_struct_copy(int size);
 ST_FUNC void mini_zero_local(int offset, int size);
+ST_FUNC void mini_row_barrier(void);
 #else
 
 #include "mini-gen.h"
@@ -59,12 +62,27 @@ void mini_write_word(unsigned char *dst, uint32_t word)
 ST_DATA const char * const target_machine_defs = "__MINIGPU__\0";
 ST_DATA const int reg_classes[NB_REGS] = {
     RC_INT | RC_FLOAT | RC_IRET, RC_INT | RC_FLOAT | RC_IRE2,
-    RC_INT | RC_FLOAT, RC_INT | RC_FLOAT, RC_INT | RC_FLOAT, RC_INT | RC_FLOAT
+    RC_INT | RC_FLOAT, RC_INT | RC_FLOAT, RC_INT | RC_FLOAT, RC_INT | RC_FLOAT,
+    RC_INT
 };
 
+enum { MINI_SAVED = 6, MINI_SAVED_HW = 28 };
+
+static unsigned mini_hw(int reg)
+{
+    return reg == MINI_SAVED ? MINI_SAVED_HW : reg + 1;
+}
+
+static int mini_saved_used;
 static int mini_frame_start;
 static int mini_has_calls;
 static int mini_has_volatile_access;
+static int mini_row_start;
+
+ST_FUNC void mini_row_barrier(void)
+{
+    mini_row_start = ind;
+}
 
 static void mini_require_word(int type)
 {
@@ -152,13 +170,12 @@ ST_FUNC void mini_zero_local(int offset, int size)
 
 static void mini_symbol_address(unsigned r, SValue *sv)
 {
-    /* JAL supplies the address of the relocatable word while skipping it. */
-    mini_imm(MINI_JAL, r, 0, 1);
+    uint32_t addend = sv->c.i;
     if (nocode_wanted)
         return;
-    greloc(cur_text_section, sv->sym, ind, R_DATA_32);
-    o(sv->c.i);
-    mini_imm(MINI_LOAD, r, r, 0);
+    greloc(cur_text_section, sv->sym, ind, R_MINI_ADDR32);
+    o(mini_encode_imm(MINI_MOVHI, r, 0, (int16_t)(addend >> 16)));
+    o(mini_encode_imm(MINI_ORI, r, r, (int16_t)addend));
 }
 
 static unsigned mini_memory_base(SValue *sv, int *offset)
@@ -177,8 +194,14 @@ static unsigned mini_memory_base(SValue *sv, int *offset)
         mini_imm(MINI_LOAD, 15, 29, sv->c.i);
         return 15;
     }
+    if (kind == VT_CONST) {
+        uint32_t address = (uint32_t)sv->c.i;
+        *offset = address & 3u;
+        mini_constant(15, address - *offset);
+        return 15;
+    }
     if (kind < NB_REGS)
-        return kind + 1;
+        return mini_hw(kind);
     tcc_error("MiniISA: unsupported memory operand");
     return 0;
 }
@@ -230,35 +253,35 @@ ST_FUNC void load(int r, SValue *sv)
             int i;
             /* Keep the base intact even when the allocator uses it as dst. */
             o(mini_encode_add(15, base, 0));
-            mini_imm(MINI_LOADUB, r + 1, 15, offset);
+            mini_imm(MINI_LOADUB, mini_hw(r), 15, offset);
             for (i = 1; i < size; ++i) {
                 mini_imm(i == size - 1 && !uns ? MINI_LOADB : MINI_LOADUB,
                          13, 15, offset + i);
                 o(mini_encode_reg(MINI_SHL, 13, 13, 8 * i) | (1u << 10));
-                o(mini_encode_reg(MINI_OR, r + 1, r + 1, 13));
+                o(mini_encode_reg(MINI_OR, mini_hw(r), mini_hw(r), 13));
             }
         } else {
-            mini_imm(op, r + 1, base, offset);
+            mini_imm(op, mini_hw(r), base, offset);
         }
     } else if (kind == VT_CMP)
-        mini_compare(r + 1, sv->cmp_r & 255, (sv->cmp_r >> 8) & 255, sv->cmp_op);
+        mini_compare(mini_hw(r), sv->cmp_r & 255, (sv->cmp_r >> 8) & 255, sv->cmp_op);
     else if (kind == VT_JMP || kind == VT_JMPI) {
         int value = kind - VT_JMP;
-        mini_imm(MINI_MOVI, r + 1, 0, value);
+        mini_imm(MINI_MOVI, mini_hw(r), 0, value);
         gjmp_addr(ind + 8);
         gsym(sv->c.i);
-        mini_imm(MINI_MOVI, r + 1, 0, value ^ 1);
+        mini_imm(MINI_MOVI, mini_hw(r), 0, value ^ 1);
     } else if (kind == (VT_CONST | VT_SYM))
-        mini_symbol_address(r + 1, sv);
+        mini_symbol_address(mini_hw(r), sv);
     else if (kind == VT_CONST) {
         /* gv loads the low word before the high word. */
         if ((sv->type.t & VT_BTYPE) != VT_LLONG)
             mini_memory_size(sv->type.t);
-        mini_constant(r + 1, sv->c.i);
+        mini_constant(mini_hw(r), sv->c.i);
     } else if (kind == VT_LOCAL)
-        mini_imm(MINI_ADDI, r + 1, 29, sv->c.i);
+        mini_imm(MINI_ADDI, mini_hw(r), 29, sv->c.i);
     else if (kind < NB_REGS)
-        o(mini_encode_add(r + 1, kind + 1, 0));
+        o(mini_encode_add(mini_hw(r), mini_hw(kind), 0));
     else
         tcc_error("MiniISA: unsupported load");
 }
@@ -275,14 +298,14 @@ ST_FUNC void store(int r, SValue *sv)
     base = mini_memory_base(sv, &offset);
     if (size > 1 && ((sv->r & VT_UNALIGNED) || (offset & (size - 1)))) {
         int i;
-        mini_imm(MINI_STOREB, r + 1, base, offset);
+        mini_imm(MINI_STOREB, mini_hw(r), base, offset);
         for (i = 1; i < size; ++i) {
-            o(mini_encode_reg(MINI_SHR, 13, r + 1, 8 * i) | (1u << 10));
+            o(mini_encode_reg(MINI_SHR, 13, mini_hw(r), 8 * i) | (1u << 10));
             mini_imm(MINI_STOREB, 13, base, offset + i);
         }
     } else {
         mini_imm(size == 4 ? MINI_STORE : size == 2 ? MINI_STOREH : MINI_STOREB,
-                 r + 1, base, offset);
+                 mini_hw(r), base, offset);
     }
 }
 
@@ -294,12 +317,17 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     if (ret_type != VT_VOID && ret_type != VT_STRUCT && !mini_wide(ret_type))
         mini_require_word(func_vt.t);
     mini_frame_start = ind;
+    mini_row_barrier();
+    tcc_state->mini_jump_count = 0;
     mini_has_calls = 0;
+    mini_saved_used = 0;
     mini_has_volatile_access = 0;
     mini_imm(MINI_ADDI, 30, 30, 0);
     mini_imm(MINI_STORE, 29, 30, 16);
     mini_imm(MINI_STORE, 31, 30, 20);
     mini_imm(MINI_ADDI, 29, 30, 0);
+    /* This slot is removed at function end if no value crossed a call. */
+    mini_imm(MINI_STORE, MINI_SAVED_HW, 30, 24);
     loc = 0;
     if (func_var) {
         int i;
@@ -603,11 +631,13 @@ static int mini_use_sp_for_leaf(int frame)
 
 ST_FUNC void gfunc_epilog(void)
 {
-    int frame = (24 - loc + 15) & -16;
+    int frame = (24 + 4 * mini_saved_used - loc + 15) & -16;
     unsigned char *start = cur_text_section->data + mini_frame_start;
     int keep_link_save = mini_has_calls || tcc_state->do_debug ||
         tcc_state->do_backtrace || tcc_state->test_coverage;
 
+    if (!mini_saved_used)
+        mini_remove_prologue_bytes(mini_frame_start + 16, 4);
     if (!func_var && !keep_link_save &&
         (!loc || (tcc_state->mini_postopt && !mini_has_volatile_access &&
                   mini_promote_leaf_slots()))) {
@@ -626,6 +656,8 @@ ST_FUNC void gfunc_epilog(void)
         mini_imm(MINI_LOAD, 31, 30, 20);
     else
         mini_remove_prologue_bytes(mini_frame_start + 8, 4);
+    if (mini_saved_used)
+        mini_imm(MINI_LOAD, MINI_SAVED_HW, 30, 24);
     mini_imm(MINI_LOAD, 29, 30, 16);
     mini_imm(MINI_ADDI, 30, 30, frame);
     mini_imm(MINI_JR, 0, 31, 0);
@@ -696,7 +728,7 @@ static int mini_direct_args(int n)
             for (i = 0; i < count; ++i) {
                 if (!(ready & (1u << i)))
                     continue;
-                if (words[i].r == 6)
+                if (words[i].r == NB_REGS)
                     o(mini_encode_add(i + 1, 7, 0));
                 else
                     load(i, &words[i]);
@@ -707,10 +739,10 @@ static int mini_direct_args(int n)
             int saved;
             for (saved = 0; !(pending & (1u << saved)); ++saved)
                 ;
-            o(mini_encode_add(7, saved + 1, 0));
+            o(mini_encode_add(7, mini_hw(saved), 0));
             for (i = 0; i < count; ++i)
                 if ((pending & (1u << i)) && words[i].r == saved)
-                    words[i].r = 6;
+                    words[i].r = NB_REGS;
         }
     }
     return 1;
@@ -723,6 +755,31 @@ static void mini_direct_call(SValue *callee)
     mini_imm(MINI_JAL, 31, 0, 0);
 }
 
+static int mini_use_copy_helper(int size, int word_aligned)
+{
+    /* A bytewise copy of 20 bytes is already larger than the shared
+       routine plus the setup for one call. */
+    return !word_aligned && size >= 20;
+}
+
+static void mini_copy_call(unsigned dst, int offset, unsigned src, int size)
+{
+    Sym *helper;
+    const char name[] = "__mini_tcc_copy";
+    if (nocode_wanted)
+        return;
+    mini_has_calls = 1;
+    helper = external_helper_sym(tok_alloc(name, sizeof(name) - 1)->tok);
+    if (offset)
+        mini_imm(MINI_ADDI, 7, dst, offset);
+    else
+        o(mini_encode_add(7, dst, 0));
+    o(mini_encode_add(8, src, 0));
+    mini_constant(9, size);
+    greloc(cur_text_section, helper, ind, R_MINI_JAL);
+    mini_imm(MINI_JAL, 31, 0, 0);
+}
+
 ST_FUNC void gfunc_call(int n)
 {
     int i, size = 0, area, offset, target = 0;
@@ -732,7 +789,29 @@ ST_FUNC void gfunc_call(int n)
         mini_has_calls = 1;
     if (direct && vtop[-n].c.i)
         tcc_error("MiniISA: direct call with nonzero addend");
-    save_regs(n + 1);
+    /* The value just below the arguments is live across this call. */
+    if (!nocode_wanted && direct && vtop - n > vstack) {
+        SValue *p, *candidate = vtop - n - 1;
+        if (candidate->r < MINI_SAVED &&
+            (candidate->type.t & VT_BTYPE) == VT_INT) {
+            for (p = vstack; p <= vtop; ++p)
+                if ((p != candidate && (p->r & VT_VALMASK) == candidate->r) ||
+                    (p->r & VT_VALMASK) == MINI_SAVED || p->r2 == MINI_SAVED ||
+                    p->r2 == candidate->r)
+                    break;
+            if (p > vtop) {
+                o(mini_encode_add(MINI_SAVED_HW, mini_hw(candidate->r), 0));
+                candidate->r = MINI_SAVED;
+                mini_saved_used = 1;
+            }
+        }
+    }
+    {
+        SValue *p;
+        for (p = vstack; p < vtop - n; ++p)
+            if ((p->r & VT_VALMASK) != MINI_SAVED)
+                save_reg(p->r);
+    }
     if (direct && mini_direct_args(n)) {
         /* The frame already reserves the four argument home slots. */
         vtop -= n;
@@ -758,9 +837,12 @@ ST_FUNC void gfunc_call(int n)
             int unaligned = vtop->r & VT_UNALIGNED;
             vtop->type.t = VT_PTR;
             gaddrof();
-            r = gv(RC_INT) + 1;
+            r = mini_hw(gv(RC_INT));
             word = 0;
-            if (align >= 4 && !unaligned) {
+            if (mini_use_copy_helper(bytes, align >= 4 && !unaligned)) {
+                mini_copy_call(30, offset, r, bytes);
+                word = bytes;
+            } else if (align >= 4 && !unaligned) {
                 for (; bytes - word >= 4; word += 4) {
                     mini_imm(MINI_LOAD, 15, r, word);
                     mini_imm(MINI_STORE, 15, 30, offset + word);
@@ -773,10 +855,10 @@ ST_FUNC void gfunc_call(int n)
             for (; word < arg_size; ++word)
                 mini_imm(MINI_STOREB, 0, 30, offset + word);
         } else {
-            r = gv(RC_INT) + 1;
+            r = mini_hw(gv(RC_INT));
             mini_imm(MINI_STORE, r, 30, offset);
             if (arg_size == 8)
-                mini_imm(MINI_STORE, vtop->r2 + 1, 30, offset + 4);
+                mini_imm(MINI_STORE, mini_hw(vtop->r2), 30, offset + 4);
         }
         vpop();
     }
@@ -784,7 +866,7 @@ ST_FUNC void gfunc_call(int n)
     if (!direct) {
         int r;
         vtop->type.t = VT_PTR;
-        r = gv(RC_INT) + 1;
+        r = mini_hw(gv(RC_INT));
         target = 15;
         o(mini_encode_add(target, r, 0));
     }
@@ -837,7 +919,7 @@ static int mini_immediate_op(int op)
         return 0;
 
     --vtop; /* the constant has no register or pending jumps */
-    a = gv(RC_INT) + 1;
+    a = mini_hw(gv(RC_INT));
     dst = a;
     if (imm_op || shift) {
         /* The left operand can share its register with another live value,
@@ -855,6 +937,112 @@ static int mini_immediate_op(int op)
         vset_VT_CMP(op);
         vtop->cmp_r = dst; /* Compare the register with R0. */
     }
+    return 1;
+}
+
+static uint32_t mini_word_at(int pc)
+{
+    const unsigned char *p = cur_text_section->data + pc;
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A frame-resident index scaled for an array of rows. The symbol pair
+   overwrites the stride register immediately after this sequence. */
+static int mini_row_index(int end, unsigned index, unsigned scale,
+                          uint16_t *slot, uint32_t *stride)
+{
+    uint32_t word;
+    int start;
+    if (end - 8 < mini_row_start)
+        return -1;
+    word = mini_word_at(end - 4);
+    if ((word & ~(31u << 11)) == (mini_encode_reg(MINI_SHL, index, index, 0) | (1u << 10))) {
+        *stride = 1u << ((word >> 11) & 31);
+        start = end - 8;
+    } else {
+        if (end - 12 < mini_row_start ||
+            word != mini_encode_reg(MINI_MUL, index, index, scale))
+            return -1;
+        word = mini_word_at(end - 8);
+        if ((word & 0xffff0000u) != mini_prefix(MINI_MOVI, scale, 0))
+            return -1;
+        *stride = (uint32_t)(int32_t)(int16_t)word;
+        start = end - 12;
+    }
+    word = mini_word_at(start);
+    if ((word & 0xffff0000u) != mini_prefix(MINI_LOAD, index, 29))
+        return -1;
+    *slot = word;
+    return start;
+}
+
+/* Fold adjacent calculations of symbol + index * stride in the emitter.
+   The first address must still be live, possibly with a member offset.
+   Nothing between the two calculations can store, call, or be a jump target. */
+static int mini_reuse_row(unsigned dst, unsigned scaled, unsigned symbol)
+{
+    Section *reloc = cur_text_section->reloc;
+    ElfW_Rel *rel;
+    SValue *p;
+    uint32_t hi, lo, word, old_stride, new_stride;
+    uint16_t old_slot, new_slot;
+    unsigned first, first_symbol, first_index, base;
+    int second, first_pair, adjust = 0;
+    if (nocode_wanted || debug_modes || mini_has_volatile_access || !reloc ||
+        reloc->data_offset < 2 * sizeof(*rel) || ind - 8 < mini_row_start)
+        return 0;
+    rel = (ElfW_Rel *)(reloc->data + reloc->data_offset) - 2;
+    if (rel[1].r_offset != ind - 8 || rel[0].r_info != rel[1].r_info ||
+        ELFW(R_TYPE)(rel[1].r_info) != R_MINI_ADDR32)
+        return 0;
+    hi = mini_word_at(ind - 8);
+    lo = mini_word_at(ind - 4);
+    if ((hi & 0xffff0000u) != mini_prefix(MINI_MOVHI, symbol, 0) ||
+        (lo & 0xffff0000u) != mini_prefix(MINI_ORI, symbol, symbol))
+        return 0;
+    second = mini_row_index(ind - 8, scaled, symbol, &new_slot, &new_stride);
+    first_pair = rel[0].r_offset;
+    if (second < 0 || first_pair < mini_row_start ||
+        (second != first_pair + 12 && second != first_pair + 16))
+        return 0;
+    word = mini_word_at(first_pair + 8);
+    first = (word >> 21) & 31;
+    first_symbol = (word >> 16) & 31;
+    first_index = (word >> 11) & 31;
+    if (word != mini_encode_add(first, first_symbol, first_index) ||
+        mini_word_at(first_pair) != (mini_prefix(MINI_MOVHI, first_symbol, 0) | (uint16_t)hi) ||
+        mini_word_at(first_pair + 4) !=
+            (mini_prefix(MINI_ORI, first_symbol, first_symbol) | (uint16_t)lo) ||
+        mini_row_index(first_pair, first_index, first_symbol, &old_slot, &old_stride) < 0 ||
+        old_slot != new_slot || old_stride != new_stride)
+        return 0;
+    base = first;
+    if (second == first_pair + 16) {
+        word = mini_word_at(first_pair + 12);
+        base = (word >> 21) & 31;
+        if ((word & 0xffff0000u) != mini_prefix(MINI_ADDI, base, first))
+            return 0;
+        adjust = -(int16_t)word;
+        if (adjust > INT16_MAX)
+            return 0;
+    }
+    if (!base || base == scaled || base == symbol)
+        return 0;
+    /* Except for the two consumed operands, none of the expression stack
+       may depend on the registers whose definitions we are about to drop. */
+    for (p = vstack; p < vtop; ++p) {
+        unsigned reg = p->r & VT_VALMASK;
+        if ((reg < NB_REGS && (mini_hw(reg) == scaled || mini_hw(reg) == symbol)) ||
+            (p->r2 < NB_REGS && (mini_hw(p->r2) == scaled || mini_hw(p->r2) == symbol)))
+            return 0;
+    }
+    ind = second;
+    reloc->data_offset -= sizeof(*rel);
+    if (adjust)
+        mini_imm(MINI_ADDI, dst, base, adjust);
+    else if (dst != base)
+        o(mini_encode_add(dst, base, 0));
     return 1;
 }
 
@@ -886,13 +1074,22 @@ ST_FUNC void gen_opi(int op)
         !(op >= TOK_ULT && op <= TOK_UGT) && !(op >= TOK_LT && op <= TOK_GT))
         tcc_error("MiniISA: unsupported integer operation");
     gv2(RC_INT, RC_INT);
-    a = vtop[-1].r + 1;
-    b = vtop->r + 1;
+    a = mini_hw(vtop[-1].r);
+    b = mini_hw(vtop->r);
     if (arithmetic) {
         vtop -= 2;
-        dst = get_reg(RC_INT) + 1;
+        /* Keep a running bit mask in its preserved register when possible. */
+        if (arithmetic == MINI_OR && a == MINI_SAVED_HW) {
+            SValue *p;
+            for (p = vstack; p <= vtop; ++p)
+                if ((p->r & VT_VALMASK) == MINI_SAVED || p->r2 == MINI_SAVED)
+                    break;
+            dst = p > vtop ? MINI_SAVED_HW : get_reg(RC_INT) + 1;
+        } else {
+            dst = get_reg(RC_INT) + 1;
+        }
         ++vtop;
-        vtop->r = dst - 1;
+        vtop->r = dst == MINI_SAVED_HW ? MINI_SAVED : dst - 1;
         if (op == TOK_UMULL) {
             /* Signed MULHI plus both corrections yields unsigned MULHI. */
             o(mini_encode_reg(MINI_MULHI, 14, a, b));
@@ -904,7 +1101,7 @@ ST_FUNC void gen_opi(int op)
             o(mini_encode_reg(MINI_ADD, 14, 14, 15));
             o(mini_encode_reg(MINI_MUL, dst, a, b));
             vtop->r2 = get_reg(RC_INT);
-            o(mini_encode_add(vtop->r2 + 1, 14, 0));
+            o(mini_encode_add(mini_hw(vtop->r2), 14, 0));
         } else if (op == TOK_ADDC1) {
             o(mini_encode_reg(MINI_ADD, 15, a, b));
             o(mini_encode_reg(MINI_SLTU, 14, 15, a));
@@ -912,7 +1109,8 @@ ST_FUNC void gen_opi(int op)
         } else {
             if (op == TOK_SUBC1)
                 o(mini_encode_reg(MINI_SLTU, 14, a, b));
-            o(mini_encode_reg(arithmetic, dst, a, b));
+            if (op != '+' || !mini_reuse_row(dst, b, a))
+                o(mini_encode_reg(arithmetic, dst, a, b));
             if (op == TOK_ADDC2 || op == TOK_SUBC2)
                 o(mini_encode_reg(arithmetic, dst, dst, 14));
         }
@@ -923,35 +1121,56 @@ ST_FUNC void gen_opi(int op)
     }
 }
 
+/* Jump lists use one-based indices, with zero denoting an empty list.
+   The pending branch word retains its opcode and registers until patched. */
+struct MiniJump {
+    uint32_t instruction;
+    int pc, next;
+};
+
 ST_FUNC void gsym_addr(int t, int a)
 {
+    if (t && a >= mini_row_start && a <= ind)
+        mini_row_start = ind;
     while (t) {
-        unsigned char *insn = cur_text_section->data + t;
-        int next = read32le(insn);
-        mini_write_word(insn, mini_encode_imm(MINI_JAL, 0, 0, 0));
-        if (!mini_relocate_jal(insn, t, a))
+        struct MiniJump *jump = &tcc_state->mini_jumps[t - 1];
+        int64_t delta = (int64_t)a - jump->pc - 4;
+        int64_t words = delta / 4;
+        if (delta % 4 || words < INT16_MIN || words > INT16_MAX)
             tcc_error("MiniISA: jump out of range");
-        t = next;
+        mini_write_word(cur_text_section->data + jump->pc, jump->instruction | (uint16_t)words);
+        t = jump->next;
     }
 }
 
-ST_FUNC int gjmp(int t)
+static int mini_pending_jump(uint32_t instruction, int next)
 {
-    int here = ind;
+    TCCState *s = tcc_state;
+    struct MiniJump *jump;
     if (nocode_wanted)
-        return t;
-    o(t);
-    return here;
+        return next;
+    if (s->mini_jump_count == s->mini_jump_capacity) {
+        s->mini_jump_capacity = s->mini_jump_capacity ? s->mini_jump_capacity * 2 : 32;
+        s->mini_jumps = tcc_realloc(s->mini_jumps, s->mini_jump_capacity * sizeof(*jump));
+    }
+    jump = &s->mini_jumps[s->mini_jump_count++];
+    jump->instruction = instruction;
+    jump->next = next;
+    jump->pc = ind;
+    o(instruction);
+    return s->mini_jump_count;
 }
+
+ST_FUNC int gjmp(int t) { return mini_pending_jump(mini_prefix(MINI_JAL, 0, 0), t); }
 ST_FUNC void gjmp_addr(int a) { gsym_addr(gjmp(0), a); }
 ST_FUNC int gjmp_append(int n, int t)
 {
     int p = n;
     if (!p)
         return t;
-    while (read32le(cur_text_section->data + p))
-        p = read32le(cur_text_section->data + p);
-    write32le(cur_text_section->data + p, t);
+    while (tcc_state->mini_jumps[p - 1].next)
+        p = tcc_state->mini_jumps[p - 1].next;
+    tcc_state->mini_jumps[p - 1].next = t;
     return n;
 }
 ST_FUNC void gen_fill_nops(int bytes)
@@ -965,26 +1184,23 @@ ST_FUNC int gjmp_cond(int op, int t)
 {
     unsigned a = vtop->cmp_r & 255;
     unsigned b = (vtop->cmp_r >> 8) & 255;
-    enum MiniOpcode skip;
-    /* Skip the pending jump when the requested condition is false. */
+    enum MiniOpcode branch;
     switch (op) {
-    case TOK_EQ: skip = MINI_BNE; break;
-    case TOK_NE: skip = MINI_BEQ; break;
-    case TOK_LT: skip = MINI_BGE; break;
-    case TOK_GE: skip = MINI_BLT; break;
-    case TOK_LE: skip = MINI_BLT; goto swap;
-    case TOK_GT: skip = MINI_BGE; goto swap;
-    case TOK_ULT: skip = MINI_BGEU; break;
-    case TOK_UGE: skip = MINI_BLTU; break;
-    case TOK_ULE: skip = MINI_BLTU; goto swap;
-    case TOK_UGT: skip = MINI_BGEU; goto swap;
+    case TOK_EQ: branch = MINI_BEQ; break;
+    case TOK_NE: branch = MINI_BNE; break;
+    case TOK_LT: branch = MINI_BLT; break;
+    case TOK_GE: branch = MINI_BGE; break;
+    case TOK_LE: branch = MINI_BGE; goto swap;
+    case TOK_GT: branch = MINI_BLT; goto swap;
+    case TOK_ULT: branch = MINI_BLTU; break;
+    case TOK_UGE: branch = MINI_BGEU; break;
+    case TOK_ULE: branch = MINI_BGEU; goto swap;
+    case TOK_UGT: branch = MINI_BLTU; goto swap;
     default: tcc_error("MiniISA: unsupported branch comparison"); return t;
     }
-    mini_imm(skip, a, b, 1);
-    return gjmp(t);
+    return mini_pending_jump(mini_prefix(branch, a, b), t);
 swap:
-    mini_imm(skip, b, a, 1);
-    return gjmp(t);
+    return mini_pending_jump(mini_prefix(branch, b, a), t);
 }
 ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *regsize)
 {
@@ -1002,9 +1218,12 @@ ST_FUNC void gen_struct_copy(int size)
         (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_LOCAL &&
         !((vtop[-1].c.i | vtop->c.i) & 3);
     gv2(RC_INT, RC_INT);
-    dst = vtop[-1].r + 1;
-    src = vtop->r + 1;
-    if (word_aligned) {
+    dst = mini_hw(vtop[-1].r);
+    src = mini_hw(vtop->r);
+    if (mini_use_copy_helper(size, word_aligned)) {
+        mini_copy_call(dst, 0, src, size);
+        offset = size;
+    } else if (word_aligned) {
         for (; size - offset >= 4; offset += 4) {
             mini_imm(MINI_LOAD, 15, src, offset);
             mini_imm(MINI_STORE, 15, dst, offset);
@@ -1040,7 +1259,7 @@ ST_FUNC void gen_opf(int op)
             r = vtop->r2;
         save_reg_upstack(r, 1);
         mini_constant(15, 0x80000000u);
-        o(mini_encode_reg(MINI_XOR, r + 1, r + 1, 15));
+        o(mini_encode_reg(MINI_XOR, mini_hw(r), mini_hw(r), 15));
         return;
     }
     switch (op) {
@@ -1085,7 +1304,7 @@ ST_FUNC void gen_cvt_itof(int t)
     if (!wide && (source & VT_UNSIGNED) && (source & VT_BTYPE) == VT_INT) {
         gv(RC_INT);
         vtop->r2 = get_reg(RC_INT);
-        mini_imm(MINI_MOVI, vtop->r2 + 1, 0, 0);
+        mini_imm(MINI_MOVI, mini_hw(vtop->r2), 0, 0);
         wide = 1;
     } else if (!wide && (source & VT_BTYPE) != VT_INT) {
         gv(RC_INT);

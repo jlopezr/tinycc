@@ -23,6 +23,9 @@
 #endif
 
 #include "tcc.h"
+#ifndef _WIN32
+# include <sys/time.h>
+#endif
 #if ONE_SOURCE
 # include "libtcc.c"
 #endif

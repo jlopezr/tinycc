@@ -41,7 +41,6 @@
 
 #ifndef _WIN32
 # include <unistd.h>
-# include <sys/time.h>
 # ifndef CONFIG_TCC_STATIC
 #  include <dlfcn.h>
 # endif
@@ -751,6 +750,8 @@ struct TCCState {
     unsigned char optimize; /* only to #define __OPTIMIZE__ */
 #ifdef TCC_TARGET_MINI
     unsigned char mini_postopt; /* promote leaf stack slots and fold their copies */
+    struct MiniJump *mini_jumps;
+    int mini_jump_count, mini_jump_capacity;
 #endif
     unsigned char option_pthread; /* -pthread option */
     unsigned char enable_new_dtags; /* -Wl,--enable-new-dtags */

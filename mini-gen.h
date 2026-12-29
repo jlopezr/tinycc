@@ -49,7 +49,4 @@ uint32_t mini_encode_add(unsigned rd, unsigned ra, unsigned rb);
 uint32_t mini_encode_imm(enum MiniOpcode op, unsigned x, unsigned y, int imm);
 void mini_write_word(unsigned char *dst, uint32_t word);
 
-/* Patch a JAL at pc. Return 0 and leave the instruction intact on failure. */
-int mini_relocate_jal(unsigned char *insn, uint32_t pc, uint32_t target);
-
 #endif

@@ -936,6 +936,9 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
     dynarray_reset(&s1->sysinclude_paths, &s1->nb_sysinclude_paths);
 
     tcc_free(s1->tcc_lib_path);
+#ifdef TCC_TARGET_MINI
+    tcc_free(s1->mini_jumps);
+#endif
     tcc_free(s1->soname);
     tcc_free(s1->version_script);
     tcc_free(s1->rpath);
